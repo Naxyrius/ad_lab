@@ -5,12 +5,20 @@
 .DESCRIPTION
     A lancer sur DC01, en administrateur du domaine : le dossier et le partage sont crees sur SRV01
     par PowerShell a distance (WinRM, active par defaut sur Windows Server).
-    Pour chaque OU choisie :
-      - un groupe de securite (GRP_<OU> par defaut) est utilise ou cree ;
-      - un dossier <racine>\<nom> est cree sur le serveur ;
-      - NTFS : Administrateurs + SYSTEM = Controle total, le groupe = Modification (ou Lecture) ;
-      - Partage SMB : Administrateurs = Controle total, le groupe = Modifier (ou Lecture).
-    Equivalent manuel : New-Item, icacls, New-SmbShare (voir le memo du README).
+
+    Les noms de dossier, de groupes et la racine sont TOUJOURS demandes (suggestions modifiables).
+
+    Modele simple (defaut) : un seul groupe par OU, en Modification ou en Lecture.
+
+    Modele AGDLP (option) : pour chaque OU
+      Utilisateurs -> groupe global (dans l'OU) -> groupe domaine local MODIFICATION
+                                                -> groupe domaine local LECTURE <- groupe de lecture transverse (optionnel)
+
+    NTFS : Administrateurs + SYSTEM = Controle total, groupe(s) en Modification / Lecture, heritage coupe.
+    Partage SMB : Admins du domaine + Administrateurs = Controle total, groupe(s) en Modifier / Lecture,
+    enumeration basee sur l'acces.
+
+    Equivalent manuel : New-ADGroup, Add-ADGroupMember, New-Item, icacls, New-SmbShare (voir le memo du README).
 #>
 $ErrorActionPreference = "Stop"
 
@@ -102,12 +110,36 @@ function Invoke-OnServer {
     return (Invoke-Command -ComputerName $Server -ScriptBlock $Script -ArgumentList $Arguments)
 }
 
+function Get-AdGroupOrNull {
+    param([string]$Name)
+    try { return (Get-ADGroup -Identity $Name -ErrorAction Stop) } catch { return $null }
+}
+
+# Cree le groupe s'il manque ; renvoie le groupe et un indicateur de creation
+function Confirm-Group {
+    param([string]$Name, [string]$Scope, [string]$PathDN, [string]$Description)
+    $G = Get-AdGroupOrNull $Name
+    if ($G) { return [pscustomobject]@{ Group = $G; Created = $false } }
+    New-ADGroup -Name $Name -SamAccountName $Name -GroupScope $Scope -GroupCategory Security -Path $PathDN -Description $Description
+    return [pscustomobject]@{ Group = (Get-ADGroup -Identity $Name); Created = $true }
+}
+
+# Ajoute un membre (objet AD) a un groupe s'il n'y est pas deja
+function Add-MemberSafe {
+    param($Group, $Member)
+    $Cur = Get-ADGroup -Identity $Group.SamAccountName -Properties Member
+    if (@($Cur.Member) -contains $Member.DistinguishedName) { return $false }
+    Add-ADGroupMember -Identity $Group -Members $Member
+    return $true
+}
+
 try {
     Import-Module ActiveDirectory
     $Domain = Get-ADDomain
     $Netbios = $Domain.NetBIOSName
     Write-Host "=== Creation de dossiers de partage par OU ===" -ForegroundColor Cyan
 
+    # --- serveur
     $Server = Read-Default "Serveur de fichiers" "SRV01"
     try {
         $Remote = Invoke-OnServer -Server $Server -Script { $env:COMPUTERNAME }
@@ -116,16 +148,45 @@ try {
         throw "Impossible de se connecter a $Server en PowerShell a distance : $($_.Exception.Message)"
     }
 
-    $Root = Read-Default "Dossier racine des partages sur $Server" "C:\Partages"
+    # --- racine : D:\Shares si un disque de donnees NTFS existe, sinon C:\Shares
+    $HasD = Invoke-OnServer -Server $Server -Script {
+        [bool](Get-Volume -DriveLetter D -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq "Fixed" -and $_.FileSystemType -eq "NTFS" })
+    }
+    if ($HasD) { $DefaultRoot = "D:\Shares" } else { $DefaultRoot = "C:\Shares" }
+    $Root = Read-Default "Dossier racine des partages sur $Server" $DefaultRoot
+
+    # --- modele de droits
+    $ModelIdx = Select-FromList -Title "Modele de droits" -Labels @(
+        "Simple : un seul groupe par OU, en modification ou en lecture",
+        "AGDLP : groupe global -> groupes domaine local (modification et lecture)"
+    )
+    $Agdlp = ($ModelIdx -eq 1)
 
     $Ous = Get-OuList
     if ($Ous.Count -eq 0) { throw "Aucune OU n'existe. Creez-en avec 01-New-OU.ps1." }
     $Sel = Select-MultiFromList -Title "Pour quelles OU creer un dossier de partage ?" -Labels @($Ous | ForEach-Object { $_.Label })
 
-    $RightsIdx = Select-FromList -Title "Droits du groupe sur le dossier" -Labels @("Modification (lecture et ecriture)", "Lecture seule")
-    if ($RightsIdx -eq 0) { $Rights = "Modify" } else { $Rights = "Read" }
+    $DlPathDN = $null          # $null = meme OU que le service
+    $ReadAllGroup = $null
+    $Rights = "Modify"
+    if ($Agdlp) {
+        $Pick = Select-FromList -Title "Ou ranger les groupes DL_ (domaine local) ?" -Labels (@("Dans l'OU du service (defaut)") + @($Ous | ForEach-Object { $_.Label }))
+        if ($Pick -gt 0) { $DlPathDN = $Ous[$Pick - 1].DN }
+        $RaName = Read-Default "Groupe global a lecture transverse sur tous les partages (nom exact, vide = aucun)" ""
+        if ($RaName) {
+            $ReadAllGroup = Get-AdGroupOrNull $RaName
+            if (-not $ReadAllGroup) { Write-Host "[INFO] Groupe '$RaName' introuvable : pas de lecture transverse." -ForegroundColor Yellow }
+        }
+    } else {
+        $RightsIdx = Select-FromList -Title "Droits du groupe sur le dossier" -Labels @("Modification (lecture et ecriture)", "Lecture seule")
+        if ($RightsIdx -eq 1) { $Rights = "Read" }
+    }
     $Abe = Read-YesNo "Activer l'enumeration basee sur l'acces (chacun ne voit que les partages auxquels il a droit) ?" $true
     $Hidden = Read-YesNo "Partages masques (nom se terminant par `$) ?" $false
+
+    # Admins du domaine (nom localise resolu depuis le SID -512)
+    $DomAdminsGroup = Get-ADGroup -Identity ($Domain.DomainSID.Value + "-512")
+    $DomAdmins = "$Netbios\$($DomAdminsGroup.SamAccountName)"
 
     $Done = @()
     foreach ($I in $Sel) {
@@ -134,25 +195,69 @@ try {
         Write-Host "--- OU : $($Ou.Label) ---" -ForegroundColor Cyan
 
         $Leaf = ($Ou.Label -split '\\')[-1]
-        $Folder = Read-Default "Nom du dossier" (ConvertTo-SafeName $Leaf)
+        $Safe = ConvertTo-SafeName $Leaf
+        $Folder = Read-Default "Nom du dossier / partage" $Safe
         if ($Folder -notmatch '^[A-Za-z0-9._\-]{1,60}$') { Write-Host "[IGNORE] Nom de dossier invalide." -ForegroundColor Yellow; continue }
         $ShareName = $Folder
         if ($Hidden) { $ShareName = $Folder + '$' }
         $Path = $Root.TrimEnd('\') + '\' + $Folder   # pas de Join-Path : le lecteur peut ne pas exister sur DC01
 
-        $GroupName = Read-Default "Groupe qui aura acces" ("GRP_" + (ConvertTo-SafeName $Leaf))
-        $Group = $null
-        try { $Group = Get-ADGroup -Identity $GroupName -ErrorAction Stop } catch { $Group = $null }
-        if (-not $Group) {
-            if (-not (Read-YesNo "Le groupe '$GroupName' n'existe pas. Le creer dans cette OU avec ses utilisateurs ?" $true)) {
-                Write-Host "[IGNORE] Pas de groupe, OU ignoree." -ForegroundColor Yellow
-                continue
+        $RwAccount = ""
+        $RAccount = ""
+        $Summary = ""
+
+        if ($Agdlp) {
+            $Metier = $Safe
+            $GgName = Read-Default "Nom du groupe global (utilisateurs)" ("GG_" + $Safe)
+            $RwName = Read-Default "Nom du groupe domaine local MODIFICATION" ("DL_" + $Safe + "_RW")
+            $RName  = Read-Default "Nom du groupe domaine local LECTURE" ("DL_" + $Safe + "_R")
+            $BadName = $false
+            foreach ($Nm in @($GgName, $RwName, $RName)) { if ($Nm -notmatch '^[A-Za-z0-9._\-]{1,64}$') { $BadName = $true } }
+            if ($BadName) { Write-Host "[IGNORE] Nom de groupe invalide." -ForegroundColor Yellow; continue }
+            if ($DlPathDN) { $DlPath = $DlPathDN } else { $DlPath = $Ou.DN }
+
+            # Groupe global du metier, alimente avec les utilisateurs de l'OU a la creation
+            $Gg = Confirm-Group -Name $GgName -Scope "Global" -PathDN $Ou.DN -Description "Metier $Metier"
+            if ($Gg.Created) {
+                $Members = @(Get-ADUser -Filter * -SearchBase $Ou.DN -SearchScope Subtree)
+                if ($Members.Count -gt 0) { Add-ADGroupMember -Identity $Gg.Group -Members $Members }
+                Write-Host "[OK] $GgName cree ($($Members.Count) utilisateur(s) de l'OU)" -ForegroundColor Green
+            } else {
+                Write-Host "[EXISTE] $GgName (inchange)" -ForegroundColor Yellow
             }
-            New-ADGroup -Name $GroupName -SamAccountName $GroupName -GroupScope Global -GroupCategory Security -Path $Ou.DN
-            $Group = Get-ADGroup -Identity $GroupName
-            $Members = @(Get-ADUser -Filter * -SearchBase $Ou.DN -SearchScope Subtree)
-            if ($Members.Count -gt 0) { Add-ADGroupMember -Identity $Group -Members $Members }
-            Write-Host "[OK] Groupe $GroupName cree ($($Members.Count) membre(s))." -ForegroundColor Green
+
+            # Groupes de domaine local : droits sur la ressource
+            $Rw = Confirm-Group -Name $RwName -Scope "DomainLocal" -PathDN $DlPath -Description "Acces en modification au partage $Metier"
+            $Rd = Confirm-Group -Name $RName  -Scope "DomainLocal" -PathDN $DlPath -Description "Acces en lecture au partage $Metier"
+            if ($Rw.Created) { Write-Host "[OK] $RwName cree" -ForegroundColor Green }
+            if ($Rd.Created) { Write-Host "[OK] $RName cree" -ForegroundColor Green }
+
+            # Imbrication AGDLP
+            if (Add-MemberSafe -Group $Rw.Group -Member $Gg.Group) { Write-Host "[OK] $GgName -> $RwName" -ForegroundColor Green }
+            if ($ReadAllGroup -and ($ReadAllGroup.SamAccountName -ne $GgName)) {
+                if (Add-MemberSafe -Group $Rd.Group -Member $ReadAllGroup) { Write-Host "[OK] $($ReadAllGroup.SamAccountName) -> $RName" -ForegroundColor Green }
+            }
+
+            $RwAccount = "$Netbios\$RwName"
+            $RAccount = "$Netbios\$RName"
+            $Summary = "$GgName > $RwName (M) / $RName (R)"
+        }
+        else {
+            $GroupName = Read-Default "Groupe qui aura acces" ("GG_" + $Safe)
+            $Group = Get-AdGroupOrNull $GroupName
+            if (-not $Group) {
+                if (-not (Read-YesNo "Le groupe '$GroupName' n'existe pas. Le creer dans cette OU avec ses utilisateurs ?" $true)) {
+                    Write-Host "[IGNORE] Pas de groupe, OU ignoree." -ForegroundColor Yellow
+                    continue
+                }
+                $Gx = Confirm-Group -Name $GroupName -Scope "Global" -PathDN $Ou.DN -Description "Acces au partage $Folder"
+                $Group = $Gx.Group
+                $Members = @(Get-ADUser -Filter * -SearchBase $Ou.DN -SearchScope Subtree)
+                if ($Members.Count -gt 0) { Add-ADGroupMember -Identity $Group -Members $Members }
+                Write-Host "[OK] Groupe $GroupName cree ($($Members.Count) membre(s))." -ForegroundColor Green
+            }
+            if ($Rights -eq "Read") { $RAccount = "$Netbios\$($Group.SamAccountName)" } else { $RwAccount = "$Netbios\$($Group.SamAccountName)" }
+            $Summary = "$($Group.SamAccountName) ($Rights)"
         }
 
         $Exists = Invoke-OnServer -Server $Server -Script { param($N) [bool](Get-SmbShare -Name $N -ErrorAction SilentlyContinue) } -Arguments @($ShareName)
@@ -160,31 +265,34 @@ try {
             if (-not (Read-YesNo "Le partage '$ShareName' existe deja sur $Server. Le recreer ?" $false)) { continue }
         }
 
-        $GroupAccount = "$Netbios\$($Group.SamAccountName)"
-        $Result = Invoke-OnServer -Server $Server -Arguments @($Path, $ShareName, $GroupAccount, $Rights, $Abe) -Script {
-            param($Path, $ShareName, $GroupAccount, $Rights, $Abe)
+        $Result = Invoke-OnServer -Server $Server -Arguments @($Path, $ShareName, $RwAccount, $RAccount, $DomAdmins, $Abe) -Script {
+            param($Path, $ShareName, $RwAccount, $RAccount, $DomAdmins, $Abe)
             $ErrorActionPreference = "Stop"
             if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
 
-            # NTFS : SID connus (independants de la langue) + groupe du domaine
-            if ($Rights -eq "Read") { $Perm = "RX" } else { $Perm = "M" }
-            $GroupGrant = "{0}:(OI)(CI){1}" -f $GroupAccount, $Perm
-            & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" $GroupGrant | Out-Null
+            # NTFS : SID connus (independants de la langue) + groupes du domaine, heritage coupe
+            $Grants = @("*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
+            if ($RwAccount) { $Grants += ("{0}:(OI)(CI)M" -f $RwAccount) }
+            if ($RAccount)  { $Grants += ("{0}:(OI)(CI)RX" -f $RAccount) }
+            & icacls.exe $Path /inheritance:r /grant:r @Grants | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls a echoue (code $LASTEXITCODE) sur $Path" }
 
             # Partage SMB
             $Admins = (New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")).Translate([System.Security.Principal.NTAccount]).Value
+            $Full = @($Admins)
+            if ($DomAdmins) { $Full += $DomAdmins }
             if (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue) { Remove-SmbShare -Name $ShareName -Force }
-            $P = @{ Name = $ShareName; Path = $Path; FullAccess = $Admins }
+            $P = @{ Name = $ShareName; Path = $Path; FullAccess = $Full }
             if ($Abe) { $P.FolderEnumerationMode = "AccessBased" }
-            if ($Rights -eq "Read") { $P.ReadAccess = $GroupAccount } else { $P.ChangeAccess = $GroupAccount }
+            if ($RwAccount) { $P.ChangeAccess = $RwAccount }
+            if ($RAccount)  { $P.ReadAccess = $RAccount }
             New-SmbShare @P | Out-Null
             return "OK"
         }
 
         if ($Result -eq "OK") {
-            Write-Host "[OK] \\$Server\$ShareName  ->  $Path  ($GroupAccount : $Rights)" -ForegroundColor Green
-            $Done += [pscustomobject]@{ OU = $Ou.Label; Partage = "\\$Server\$ShareName"; Dossier = $Path; Groupe = $GroupAccount; Droits = $Rights }
+            Write-Host "[OK] \\$Server\$ShareName  ->  $Path" -ForegroundColor Green
+            $Done += [pscustomobject]@{ OU = $Ou.Label; Partage = "\\$Server\$ShareName"; Dossier = $Path; Droits = $Summary }
         }
     }
 
@@ -194,6 +302,7 @@ try {
         $Done | Format-Table -AutoSize
         Write-Host "Test depuis le poste client (session d'un membre du groupe, apres reconnexion) :" -ForegroundColor DarkGray
         Write-Host "  net use S: \\$Server\<partage>        ou        explorer \\$Server\<partage>" -ForegroundColor DarkGray
+        Write-Host "Controle cote serveur : Get-SmbShareAccess -Name <partage> ; icacls <dossier>" -ForegroundColor DarkGray
     }
 }
 catch {

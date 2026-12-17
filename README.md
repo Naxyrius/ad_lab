@@ -72,10 +72,29 @@ ad_lab/
     02-Configure-SRV01.ps1         SRV01 : IP, renommage + jointure, File Server, heure
     03-Configure-CLIENT01.ps1      CLIENT01 : IP, vérif. édition, renommage + jointure, heure
     04-Test-Socle.ps1              recette complète, à lancer sur les 3 machines
-  toolbox_jourJ/            réservé aux outils du jour J (vide)
+  toolbox_jourJ/            boîte à outils d'administration du domaine (voir ci-dessous)
+    README.md                      lancement des scripts, scénario type, mémo PowerShell
+    00-Menu.ps1                    menu qui lance les scripts suivants
+    01-New-OU.ps1                  crée des OU
+    02-New-User.ps1                crée des utilisateurs dans une OU
+    03-New-Group.ps1               crée un groupe de sécurité et ses membres
+    04-New-Share.ps1               crée un dossier de partage par OU sur SRV01
+    05-New-GPO.ps1                 crée une GPO utilisateur liée à une OU
+    06-Show-Domaine.ps1            bilan du domaine (lecture seule)
 ```
 
 Les `.ps1` sont volontairement en ASCII (sans accent) pour éviter les problèmes d'encodage de Windows PowerShell 5.1.
+
+### Boîte à outils `toolbox_jourJ`
+
+Scripts interactifs et indépendants (OU, utilisateurs, groupes, partages par OU, GPO), lancés **depuis DC01** : les dossiers et partages de SRV01 sont créés à distance. Détails, scénario « OU + 3 utilisateurs + partage accessible depuis CLIENT01 » et mémo PowerShell : [`toolbox_jourJ/README.md`](toolbox_jourJ/README.md).
+
+```powershell
+cd <dossier>\toolbox_jourJ
+powershell -ExecutionPolicy Bypass -File .\00-Menu.ps1
+```
+
+Ils ne font pas partie du socle : ne les lancer qu'après validation du socle, et vérifier au préalable qu'ils sont autorisés le jour de l'épreuve.
 
 ## 6. Reconstruire le socle de zéro
 
@@ -140,6 +159,7 @@ Résultat attendu du test 04 : `[PASS]` partout. Seuls les deux `[WARN]` des con
 - **Espace disque** : DC01 avait 14,5 Go libres à la validation (le test exige plus de 10 Go). Ne pas l'entamer.
 - **Édition Evaluation** : les serveurs sont en Evaluation (180 jours). Largement suffisant pour le partiel.
 - **Compte administrateur local de DC01** : après promotion, c'est le compte du domaine. Il n'y a pas de compte local sur DC01.
+- **Carte NAT** : ne pas la remettre sur DC01 (un DC à deux cartes enregistre deux IP dans le DNS et reçoit une passerelle). Pour récupérer des fichiers, les copier depuis le PC hôte (glisser-déposer VMware ou ISO) ; voir `toolbox_jourJ/README.md`.
 - **Un DC isolé** : ne pas le joindre à un autre réseau, ne pas ajouter de DC02 (non requis : l'exercice de réplication utilise une annexe commune).
 
 ## 9. Checklist avant le jour J

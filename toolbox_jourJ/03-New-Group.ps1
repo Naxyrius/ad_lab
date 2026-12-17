@@ -4,8 +4,8 @@
     Cree un groupe de securite dans une OU et y ajoute des membres, de facon interactive.
 .DESCRIPTION
     A lancer sur DC01, en administrateur du domaine.
-    Equivalent : New-ADGroup -Name GRP_Compta -GroupScope Global -GroupCategory Security -Path "OU=Compta,DC=lab,DC=local"
-                 Add-ADGroupMember -Identity GRP_Compta -Members jean.dupont
+    Equivalent : New-ADGroup -Name GG_Compta -GroupScope Global -GroupCategory Security -Path "OU=Compta,DC=lab,DC=local"
+                 Add-ADGroupMember -Identity GG_Compta -Members jean.dupont
     Rappel (AGDLP) : comptes -> groupes Globaux -> groupes Domaine Local -> permissions.
     Pour un petit labo, un groupe Global recoit directement les droits sur le partage.
 #>
@@ -74,12 +74,17 @@ function ConvertTo-Ascii {
     return $Sb.ToString().Normalize([Text.NormalizationForm]::FormC)
 }
 
+# Nom SUGGERE uniquement (toujours modifiable a la question). Aucune nomenclature imposee.
 function New-GroupName {
-    param([string]$OuLabel)
+    param([string]$OuLabel, [string]$Scope = "Global")
     $Leaf = ($OuLabel -split '\\')[-1]
     if ($Leaf -like "(*") { $Leaf = "Groupe" }
     $S = (ConvertTo-Ascii $Leaf) -replace '[^A-Za-z0-9._\-]', '_'
-    return "GRP_$S"
+    switch ($Scope) {
+        "DomainLocal" { return "DL_${S}_RW" }
+        "Universal"   { return "GU_$S" }
+        default       { return "GG_$S" }
+    }
 }
 
 try {
@@ -87,7 +92,16 @@ try {
     Write-Host "=== Creation d'un groupe de securite ===" -ForegroundColor Cyan
 
     $Ou = Select-Ou -Title "Dans quelle OU creer le groupe ?" -IncludeRoot
-    $Name = Read-Default "Nom du groupe" (New-GroupName $Ou.Label)
+
+    $ScopeLabels = @(
+        "Global : regroupe des utilisateurs (usage courant)",
+        "Domaine local : donne des droits sur une ressource (recoit des groupes globaux)",
+        "Universel : plusieurs domaines"
+    )
+    $ScopeValues = @("Global", "DomainLocal", "Universal")
+    $Scope = $ScopeValues[(Select-FromList -Title "Etendue du groupe" -Labels $ScopeLabels)]
+
+    $Name = Read-Default "Nom du groupe" (New-GroupName $Ou.Label $Scope)
     if ($Name -notmatch '^[A-Za-z0-9._\- ]{1,64}$') { throw "Nom de groupe invalide (lettres, chiffres, . _ - et espaces, 64 max)." }
 
     $Group = $null
@@ -95,16 +109,9 @@ try {
 
     if ($Group) {
         Write-Host "[EXISTE] Le groupe '$Name' existe deja : on ajoute seulement des membres." -ForegroundColor Yellow
+        $Scope = [string]$Group.GroupScope
     } else {
-        $ScopeLabels = @(
-            "Global (recommande : regroupe des utilisateurs)",
-            "Domaine local (donne des droits sur une ressource)",
-            "Universel (plusieurs domaines)"
-        )
-        $ScopeValues = @("Global", "DomainLocal", "Universal")
-        $Scope = $ScopeValues[(Select-FromList -Title "Etendue du groupe" -Labels $ScopeLabels)]
         $Desc = Read-Host "Description (facultatif)"
-
         $P = @{
             Name           = $Name
             SamAccountName = $Name
@@ -118,26 +125,36 @@ try {
         Write-Host "[OK] Groupe cree : $($Group.DistinguishedName)" -ForegroundColor Green
     }
 
-    $ModeLabels = @(
-        "Tous les utilisateurs de l'OU choisie (et de ses sous-OU)",
-        "Saisir des identifiants (separes par des virgules)",
-        "Aucun membre pour l'instant"
-    )
-    $Mode = Select-FromList -Title "Membres a ajouter" -Labels $ModeLabels
-
     $Users = @()
-    if ($Mode -eq 0) {
-        if ($Ou.Label -eq "(racine du domaine)") {
-            Write-Host "Choix impossible a la racine du domaine (comptes integres). Aucun membre ajoute." -ForegroundColor Yellow
-        } else {
-            $Users = @(Get-ADUser -Filter * -SearchBase $Ou.DN -SearchScope Subtree)
+    if ($Scope -eq "DomainLocal") {
+        # AGDLP : un groupe de domaine local contient des GROUPES globaux, pas des comptes
+        Write-Host "Un groupe de domaine local recoit des groupes globaux (modele AGDLP)." -ForegroundColor DarkGray
+        $RawG = Read-Host "Groupes membres, ex: GG_Compta (separes par des virgules, vide = aucun)"
+        foreach ($Gn in @($RawG -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            try { $Users += Get-ADGroup -Identity $Gn -ErrorAction Stop }
+            catch { Write-Host "[INTROUVABLE] $Gn" -ForegroundColor Yellow }
         }
-    }
-    elseif ($Mode -eq 1) {
-        $Raw = Read-Host "Identifiants (ex: jean.dupont, marie.martin)"
-        foreach ($Id in @($Raw -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-            try { $Users += Get-ADUser -Identity $Id -ErrorAction Stop }
-            catch { Write-Host "[INTROUVABLE] $Id" -ForegroundColor Yellow }
+    } else {
+        $ModeLabels = @(
+            "Tous les utilisateurs de l'OU choisie (et de ses sous-OU)",
+            "Saisir des identifiants (separes par des virgules)",
+            "Aucun membre pour l'instant"
+        )
+        $Mode = Select-FromList -Title "Membres a ajouter" -Labels $ModeLabels
+
+        if ($Mode -eq 0) {
+            if ($Ou.Label -eq "(racine du domaine)") {
+                Write-Host "Choix impossible a la racine du domaine (comptes integres). Aucun membre ajoute." -ForegroundColor Yellow
+            } else {
+                $Users = @(Get-ADUser -Filter * -SearchBase $Ou.DN -SearchScope Subtree)
+            }
+        }
+        elseif ($Mode -eq 1) {
+            $Raw = Read-Host "Identifiants (ex: jean.dupont, marie.martin)"
+            foreach ($Id in @($Raw -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                try { $Users += Get-ADUser -Identity $Id -ErrorAction Stop }
+                catch { Write-Host "[INTROUVABLE] $Id" -ForegroundColor Yellow }
+            }
         }
     }
 

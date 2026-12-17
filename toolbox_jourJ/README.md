@@ -18,12 +18,12 @@ Chaque script pose des questions (avec une valeur par défaut entre crochets : `
 | `00-Menu.ps1` | Menu qui lance les scripts ci-dessous | numéro du script |
 | `01-New-OU.ps1` | Crée une ou plusieurs OU | OU parent, noms (séparés par des virgules), protection contre la suppression |
 | `02-New-User.ps1` | Crée des utilisateurs dans une OU | OU, groupe (facultatif), prénom, nom, identifiant (proposé : `prenom.nom`), mot de passe, changement à la 1ʳᵉ connexion |
-| `03-New-Group.ps1` | Crée un groupe de sécurité et ajoute des membres | OU, nom (proposé : `GRP_<OU>`), étendue, membres (tous ceux de l'OU, ou une liste) |
-| `04-New-Share.ps1` | Crée un dossier + un partage **par OU** sur SRV01 | serveur, dossier racine (`C:\Partages`), OU (une ou plusieurs), nom du dossier, groupe, droits (modification / lecture), énumération basée sur l'accès, partage masqué |
+| `03-New-Group.ps1` | Crée un groupe de sécurité et ajoute des membres | OU, étendue, nom (simple suggestion, toujours modifiable), membres (un groupe DL reçoit des **groupes globaux**, pas des comptes) |
+| `04-New-Share.ps1` | Crée un dossier + un partage **par OU** sur SRV01 | serveur, dossier racine (`D:\Shares` si un disque D: NTFS existe, sinon `C:\Shares`), modèle simple (un groupe par OU, défaut) ou AGDLP, OU (une ou plusieurs), nom du dossier, noms des groupes (suggestions modifiables), groupe de lecture transverse (facultatif), énumération basée sur l'accès, partage masqué |
 | `05-New-GPO.ps1` | Crée une GPO utilisateur et la lie à une OU | OU, nom de GPO, paramètres à inclure (lecteur réseau, blocages, verrouillage...) |
 | `06-Show-Domaine.ps1` | Bilan en lecture seule : OU, utilisateurs, groupes, GPO liées, partages | serveur de fichiers |
 
-Droits posés par `04-New-Share.ps1` : NTFS = Administrateurs + SYSTEM contrôle total, le groupe de l'OU en Modification (ou Lecture), héritage coupé ; partage SMB = Administrateurs contrôle total, le groupe en Modifier (ou Lecture). Les SID connus sont utilisés, donc rien ne dépend de la langue de Windows.
+**Aucune nomenclature n'est imposée** : tous les noms (OU, logins, groupes, dossiers, racine) sont demandés, avec une suggestion qu'on valide par Entrée ou qu'on remplace. Droits posés par `04-New-Share.ps1` : NTFS = Administrateurs + SYSTEM contrôle total, le(s) groupe(s) en Modification / Lecture, héritage coupé ; partage SMB = Admins du domaine + Administrateurs contrôle total, le(s) groupe(s) en Modifier / Lecture, énumération basée sur l'accès. Mode simple : un groupe par OU (créé avec les utilisateurs de l'OU s'il n'existe pas). Mode AGDLP : groupe global → groupe domaine local « modification » et groupe domaine local « lecture » (+ éventuel groupe de lecture transverse). Les SID connus sont utilisés, donc rien ne dépend de la langue de Windows.
 
 ## 2. Récupérer les scripts sur DC01
 
@@ -61,7 +61,7 @@ Sur **DC01** :
 
 1. `01-New-OU.ps1` : parent = racine, nom = `Compta` (ou `Compta, RH` pour deux d'un coup).
 2. `02-New-User.ps1` : OU = `Compta`, trois utilisateurs (répondre `o` à « Créer un autre utilisateur ? »). Mot de passe conforme à la politique (7 caractères minimum avec 3 types parmi majuscule, minuscule, chiffre, symbole).
-3. `04-New-Share.ps1` : serveur `SRV01`, OU = `Compta`, groupe `GRP_Compta` (il sera **créé avec les 3 utilisateurs** s'il n'existe pas), droits = Modification. Le partage est `\\SRV01\Compta`.
+3. `04-New-Share.ps1` : serveur `SRV01`, OU = `Compta`, modèle simple, groupe `GG_Compta` (suggestion, ou le nom demandé par le sujet) : il est **créé avec les 3 utilisateurs**, droits = Modification. Le partage est `\\SRV01\Compta`.
 4. *(Facultatif)* `05-New-GPO.ps1` : OU = `Compta`, paramètre 1 (lecteur réseau) avec `S:` → `\\SRV01\Compta`, plus d'autres paramètres si besoin.
 5. `06-Show-Domaine.ps1` pour vérifier le résultat.
 
@@ -104,10 +104,10 @@ Import-Csv .\users.csv -Delimiter ";" | ForEach-Object {
 
 ### Groupes
 ```powershell
-New-ADGroup -Name GRP_Compta -GroupScope Global -GroupCategory Security -Path "OU=Compta,DC=lab,DC=local"
-Add-ADGroupMember -Identity GRP_Compta -Members jean.dupont, marie.martin
-Remove-ADGroupMember -Identity GRP_Compta -Members jean.dupont -Confirm:$false
-Get-ADGroupMember GRP_Compta -Recursive | Select-Object Name, SamAccountName
+New-ADGroup -Name GG_Compta -GroupScope Global -GroupCategory Security -Path "OU=Compta,DC=lab,DC=local"
+Add-ADGroupMember -Identity GG_Compta -Members jean.dupont, marie.martin
+Remove-ADGroupMember -Identity GG_Compta -Members jean.dupont -Confirm:$false
+Get-ADGroupMember GG_Compta -Recursive | Select-Object Name, SamAccountName
 Get-ADPrincipalGroupMembership jean.dupont | Select-Object Name                  # groupes d'un utilisateur
 ```
 Rappel **AGDLP** : **A**ccounts → **G**lobal groups → **D**omain **L**ocal groups → **P**ermissions.
@@ -132,17 +132,17 @@ whoami /all ; klist ; nltest /dsgetdc:lab.local
 ### Partages et NTFS (à lancer sur SRV01, ou via `Invoke-Command -ComputerName SRV01 { ... }`)
 ```powershell
 Get-SmbShare ; Get-SmbShareAccess -Name Compta
-New-SmbShare -Name Compta -Path C:\Partages\Compta -ChangeAccess "LAB\GRP_Compta" -FullAccess "BUILTIN\Administrateurs" -FolderEnumerationMode AccessBased
-Grant-SmbShareAccess -Name Compta -AccountName "LAB\GRP_RH" -AccessRight Read -Force
-Revoke-SmbShareAccess -Name Compta -AccountName "LAB\GRP_RH" -Force
+New-SmbShare -Name Compta -Path C:\Shares\Compta -ChangeAccess "LAB\GG_Compta" -FullAccess "BUILTIN\Administrateurs" -FolderEnumerationMode AccessBased
+Grant-SmbShareAccess -Name Compta -AccountName "LAB\GG_RH" -AccessRight Read -Force
+Revoke-SmbShareAccess -Name Compta -AccountName "LAB\GG_RH" -Force
 Remove-SmbShare -Name Compta -Force
 Get-SmbSession ; Get-SmbOpenFile                      # qui est connecté, quels fichiers ouverts
 Close-SmbOpenFile -FileId <id> -Force
-icacls C:\Partages\Compta                              # voir les droits NTFS
-icacls C:\Partages\Compta /grant "LAB\GRP_Compta:(OI)(CI)M"       # M = modification, RX = lecture, F = contrôle total
-icacls C:\Partages\Compta /remove "LAB\GRP_RH"
-icacls C:\Partages\Compta /inheritance:d               # réactiver l'héritage
-(Get-Acl C:\Partages\Compta).Access | Format-Table IdentityReference, FileSystemRights, AccessControlType
+icacls C:\Shares\Compta                              # voir les droits NTFS
+icacls C:\Shares\Compta /grant "LAB\GG_Compta:(OI)(CI)M"       # M = modification, RX = lecture, F = contrôle total
+icacls C:\Shares\Compta /remove "LAB\GG_RH"
+icacls C:\Shares\Compta /inheritance:d               # réactiver l'héritage
+(Get-Acl C:\Shares\Compta).Access | Format-Table IdentityReference, FileSystemRights, AccessControlType
 ```
 Accès à distance : `Enter-PSSession -ComputerName SRV01` (puis `exit`), ou `Invoke-Command -ComputerName SRV01 -ScriptBlock { Get-SmbShare }`.
 
@@ -155,7 +155,7 @@ Set-GPLink -Name "GPO_Compta" -Target "OU=Compta,DC=lab,DC=local" -Enforced Yes 
 Set-GPInheritance -Target "OU=Compta,DC=lab,DC=local" -IsBlocked Yes                # bloquer l'héritage
 Get-GPInheritance -Target "OU=Compta,DC=lab,DC=local"
 Set-GPRegistryValue -Name "GPO_Compta" -Key "HKCU\Software\Policies\Microsoft\Windows\System" -ValueName DisableCMD -Type DWord -Value 1
-Set-GPPermission -Name "GPO_Compta" -TargetName GRP_Compta -TargetType Group -PermissionLevel GpoApply    # filtrage de sécurité
+Set-GPPermission -Name "GPO_Compta" -TargetName GG_Compta -TargetType Group -PermissionLevel GpoApply    # filtrage de sécurité
 Get-GPOReport -Name "GPO_Compta" -ReportType Html -Path C:\gpo.html
 Backup-GPO -All -Path C:\BackupGPO ; Restore-GPO -Name "GPO_Compta" -Path C:\BackupGPO
 Remove-GPO -Name "GPO_Compta"
@@ -250,12 +250,61 @@ Les noms de groupes changent selon la langue (Administrateurs / Administrators, 
 $sid = (Get-ADDomain).DomainSID.Value ; Get-ADGroup "$sid-512"                      # Admins du domaine, quelle que soit la langue
 ```
 
+### Autres commandes utiles (import CSV, corbeille, PSO, délégation, gMSA, FSMO, Kerberos, GPO avancées)
+
+Commandes génériques, à adapter aux noms du sujet.
+
+```powershell
+# Utilisateurs en masse depuis un CSV (colonnes Firstname;Lastname;Department, à adapter)
+Import-Csv .\employees.csv -Delimiter ';' | ForEach-Object {
+    $sam = ("{0}.{1}" -f $_.Firstname, $_.Lastname).ToLower()
+    New-ADUser -Name "$($_.Firstname) $($_.Lastname)" -GivenName $_.Firstname -Surname $_.Lastname -SamAccountName $sam `
+      -UserPrincipalName "$sam@lab.local" -Department $_.Department -Path "OU=$($_.Department),DC=lab,DC=local" `
+      -AccountPassword (Read-Host "MDP $sam" -AsSecureString) -ChangePasswordAtLogon $true -Enabled $true }
+
+# Corbeille AD (irréversible une fois activée)
+Enable-ADOptionalFeature 'Recycle Bin Feature' -Scope ForestOrConfigurationSet -Target lab.local
+Get-ADObject -Filter 'isDeleted -eq $true -and Name -like "*dupont*"' -IncludeDeletedObjects | Restore-ADObject
+
+# Mot de passe fin (PSO)
+New-ADFineGrainedPasswordPolicy -Name PSO_Admins -Precedence 10 -MinPasswordLength 12 -ComplexityEnabled $true -LockoutThreshold 5 `
+  -LockoutDuration 00:30:00 -LockoutObservationWindow 00:30:00 -MinPasswordAge 1.00:00:00 -MaxPasswordAge 60.00:00:00 -PasswordHistoryCount 10
+Add-ADFineGrainedPasswordPolicySubject PSO_Admins -Subjects "Admins du domaine"
+Get-ADUserResultantPasswordPolicy jean.dupont
+
+# Délégation (ex. helpdesk : réinitialiser les mots de passe d'une OU) : en interface, clic droit OU > Déléguer le contrôle,
+# ou dsacls "OU=Compta,DC=lab,DC=local" /G "LAB\GG_Helpdesk:CA;Reset Password;user"
+
+# gMSA
+Add-KdsRootKey -EffectiveTime (Get-Date).AddHours(-10)       # lab uniquement
+New-ADServiceAccount -Name gmsa_app -DNSHostName gmsa_app.lab.local -PrincipalsAllowedToRetrieveManagedPassword SRV01$
+Install-ADServiceAccount gmsa_app ; Test-ADServiceAccount gmsa_app    # le 2e sur SRV01
+
+# Rôles FSMO, réplication, sites (utile seulement avec un 2e DC)
+netdom query fsmo
+Move-ADDirectoryServerOperationMasterRole -Identity DC02 -OperationMasterRole PDCEmulator,RIDMaster,InfrastructureMaster,SchemaMaster,DomainNamingMaster
+repadmin /syncall /AePdq ; repadmin /replsummary
+New-ADReplicationSubnet -Name 192.168.56.0/24 -Site Default-First-Site-Name
+
+# Kerberos / SPN / canal sécurisé / horloge
+setspn -L SRV01 ; setspn -X ; klist ; klist purge ; nltest /sc_verify:lab.local
+Test-ComputerSecureChannel -Verbose ; Test-ComputerSecureChannel -Repair -Credential LAB\Administrateur   # sur le poste concerné
+w32tm /query /status ; w32tm /resync /force ; net time \\DC01 /set /y     # décalage > 5 min = échec Kerberos
+
+# GPO : filtrage de sécurité, bouclage (loopback), sauvegarde et rapport
+Set-GPPermission -Name GPO_Finance -TargetName GG_Finance -TargetType Group -PermissionLevel GpoApply
+Set-GPPermission -Name GPO_Finance -TargetName "Utilisateurs authentifiés" -TargetType Group -PermissionLevel GpoRead   # lecture seule (sinon GPO appliquée à tous)
+Set-GPRegistryValue -Name GPO_Kiosk -Key "HKLM\Software\Policies\Microsoft\Windows\System" -ValueName UserPolicyMode -Type DWord -Value 2   # 2 = Replace, 1 = Merge
+Backup-GPO -All -Path C:\Sauvegarde ; Get-GPOReport -All -ReportType Html -Path C:\gpo.html
+gpresult /r /scope:user ; gpresult /h C:\gp.html /f
+```
+
 ## 6. Dépannage rapide
 
 | Symptôme | À vérifier |
 |----------|------------|
 | `04-New-Share` : « Impossible de se connecter à SRV01 » | SRV01 démarré ? `Test-WSMan SRV01` ; `Resolve-DnsName srv01.lab.local -DnsOnly` ; sur SRV01 : `Enable-PSRemoting -Force` |
-| L'utilisateur reçoit « Accès refusé » sur le partage | Il s'est reconnecté depuis l'ajout au groupe ? Est-il dans `GRP_<OU>` (`Get-ADGroupMember`) ? Droits de partage **et** NTFS (`Get-SmbShareAccess`, `icacls`) |
+| L'utilisateur reçoit « Accès refusé » sur le partage | Il s'est reconnecté depuis l'ajout au groupe ? Est-il dans le groupe du partage, directement ou via un groupe imbriqué (`Get-ADGroupMember -Recursive`) ? Droits de partage **et** NTFS (`Get-SmbShareAccess`, `icacls`) |
 | Le lecteur réseau de la GPO n'apparaît pas | `gpupdate /force` puis reconnexion ; `gpresult /r /scope:user` (la GPO est-elle listée ?) ; l'utilisateur est-il bien **dans l'OU** liée ? |
 | `New-ADUser` : mot de passe refusé | Politique de complexité (7 caractères minimum, 3 types de caractères sur 4) : `Get-ADDefaultDomainPasswordPolicy` |
 | `New-ADUser` : l'objet existe déjà | Deux « Prénom NOM » identiques dans la même OU : changer le nom affiché ou l'OU |
