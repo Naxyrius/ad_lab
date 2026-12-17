@@ -65,11 +65,11 @@ if ($Sku -in 98, 99, 100, 101) {
 # 1. Reseau
 $Adapter = Get-LabAdapter -Name $AdapterName
 Set-LabIP -Adapter $Adapter -IP $IPAddress -Prefix $PrefixLength -Dns $DNSServer
-Enable-NetFirewallRule -Name "FPS-ICMP4-ERQ-In"
+Set-NetFirewallRule -Name "FPS-ICMP4-ERQ-In" -Enabled True -Profile Any
 
 # 2. Renommage + jointure
 if ((Get-CimInstance Win32_ComputerSystem).Domain -ne $DomainName) {
-    if (-not (Resolve-DnsName -Name $DomainName -ErrorAction SilentlyContinue)) {
+    if (-not (Resolve-DnsName -Name $DomainName -Server $DNSServer -DnsOnly -ErrorAction SilentlyContinue)) {
         throw "Impossible de resoudre $DomainName via $DNSServer. Verifiez que DC01 est demarre et que 01-Configure-DC01.ps1 est termine."
     }
     Write-Host "[*] Renommage en $ComputerName et jointure a $DomainName (redemarrage automatique)..." -ForegroundColor Yellow

@@ -63,7 +63,7 @@ Write-Check "Domaine" ($CurrentDomain -eq $ExpectedDomain) "($CurrentDomain)"
 
 # 3. Resolution DNS et ping des 3 machines
 foreach ($H in $HostsToCheck) {
-    $DnsRes = Resolve-DnsName -Name "$($H.Name).$ExpectedDomain" -Type A -ErrorAction SilentlyContinue
+    $DnsRes = Resolve-DnsName -Name "$($H.Name).$ExpectedDomain" -Type A -DnsOnly -ErrorAction SilentlyContinue
     $ResolvedIP = ($DnsRes | Select-Object -First 1).IPAddress
     Write-Check "DNS $($H.Name).$ExpectedDomain" ($ResolvedIP -eq $H.IP) "(Attendu: $($H.IP) | Obtenu: $ResolvedIP)"
 
@@ -72,7 +72,7 @@ foreach ($H in $HostsToCheck) {
 }
 
 # 4. Enregistrements SRV Active Directory
-$SrvRes = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$ExpectedDomain" -Type SRV -ErrorAction SilentlyContinue
+$SrvRes = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$ExpectedDomain" -Type SRV -DnsOnly -ErrorAction SilentlyContinue
 Write-Check "Enregistrement DNS SRV LDAP" ($null -ne $SrvRes)
 
 # 5. Synchronisation horaire
@@ -132,7 +132,7 @@ if ($Me -ne $DcName) {
     try {
         $AdminsSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
         $LocalAdmins = @(Get-LocalGroupMember -SID $AdminsSid -ErrorAction Stop |
-            Where-Object { $_.ObjectClass -eq "User" -and $_.PrincipalSource -eq "Local" } |
+            Where-Object { $_.PrincipalSource -eq "Local" } |
             Where-Object { (Get-LocalUser -SID $_.SID -ErrorAction SilentlyContinue).Enabled })
         Write-Check "Compte administrateur local actif" ($LocalAdmins.Count -ge 1) "($(($LocalAdmins | ForEach-Object { $_.Name }) -join ', '))"
     } catch {

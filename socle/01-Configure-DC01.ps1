@@ -61,7 +61,7 @@ $Adapter = Get-LabAdapter -Name $AdapterName
 Set-LabIP -Adapter $Adapter -IP $IPAddress -Prefix $PrefixLength -Dns $DNSServer
 
 # Autorise le ping (regle ICMPv4 echo, nom independant de la langue)
-Enable-NetFirewallRule -Name "FPS-ICMP4-ERQ-In"
+Set-NetFirewallRule -Name "FPS-ICMP4-ERQ-In" -Enabled True -Profile Any
 
 # 2. Renommage
 if ($env:COMPUTERNAME -ne $ComputerName) {
